@@ -1,269 +1,254 @@
-/*
- * Сервер комнат для «Битвы отрядов» (до 8 игроков, 4 на 4).
- * Работает на Node.js + WebSocket. Открой ссылку сервера в браузере: должно быть написано "ok".
- *
- * Что делает сервер:
- *  - держит комнаты по коду, раздаёт игрокам команды A/B (по 4 человека),
- *  - принимает позицию каждого игрока и рассылает всем остальным 15 раз в секунду (одним пакетом),
- *  - сам считает здоровье и убийства (клиент присылает только «попал»), чтобы нельзя было просто написать себе 200 HP,
- *  - пересылает события (выстрел, упал, подняли, граната, смена оружия) и чат.
- *
- * Сообщения клиент -> сервер (JSON):
- *  {t:'join', room:'ABC12', name:'Asan', fi:'wolf', team:'A'|'B' (необязательно), uid:'...'}
- *  {t:'s', x,z,y,pe,sp,st,w,fi,h,rl,hl,dn}        позиция и состояние, слать ~15 раз в секунду
- *  {t:'hit', to:'<id>', dmg:35, hs:0|1}           я попал в игрока
- *  {t:'heal', v:50}  {t:'ev', k:'fire'|'down'|'rev'|'gren'|'wep'|..., d:{...}}
- *  {t:'chat', m:'текст'}  {t:'start'} (только хозяин)  {t:'ping', n:1}
- * Сообщения сервер -> клиент:
- *  joined, pj (вошёл), pl (вышел), host, snap, hp, kill, ev, chat, start, pong, err
- */
 'use strict';
+/* Игровой сервер комнат (Free Fire-стиль) v2: дуэль, битва отрядов, королевская битва.
+   Один процесс, WebSocket. Комнаты хранятся только в памяти.
+   Что нового в v2:
+   - слоты игроков (ps): у каждого игрока стабильный номер 0..N-1 (0 = хозяин);
+   - сообщение g: адресная пересылка игровых данных (to: 'all' | 'h' | номер слота);
+   - сообщение gone: сообщает, что игрок вышел во время матча;
+   - быстрый поиск (quick): ищет открытую комнату нужного режима, а если за FILL_MS
+     (12 секунд) не набрался полный состав, матч стартует сам, а недостающих добавляют боты. */
 const http = require('http');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
-const TEAM_MAX = 4;            // игроков в команде
-const MAX_PLAYERS = TEAM_MAX * 2;
+const FILL_MS = +process.env.FILL_MS || 12000;   /* ждать живых игроков, потом стартовать с ботами */
+const MODES = { duel: 2, rank: 2, squad: 4, br: 30 };    /* вместимость по умолчанию */
+const SQUAD_MIN = 2, SQUAD_MAX = 4;                       /* размер отряда выбирает хозяин */
 const MAX_ROOMS = 300;
-const MAX_HP = 200;
-const TICK_MS = 66;            // ~15 раз в секунду
-const MSG_PER_SEC = 80;        // защита от спама
-const ROOM_IDLE_MS = 30 * 60 * 1000;
+const MAX_CONN = 400;
+const MAX_MSG = 16384;                 /* снимок боя больше обычного сообщения */
+const RATE = 70, BURST = 140;          /* сообщений в секунду / запас на всплеск */
+const IDLE_MS = 30 * 60 * 1000;
+const CODE_CH = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const rooms = new Map();
-let nextId = 1;
+let conns = 0;
 
-/* ---------- HTTP: ссылка в браузере показывает "ok" ---------- */
-const server = http.createServer((req, res) => {
-  const h = {
-    'Content-Type': 'text/plain; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Cache-Control': 'no-store'
+function code() {
+  for (let k = 0; k < 50; k++) {
+    let c = '';
+    for (let i = 0; i < 5; i++) c += CODE_CH[(Math.random() * CODE_CH.length) | 0];
+    if (!rooms.has(c)) return c;
+  }
+  return null;
+}
+const clean = (s, n) => String(s == null ? '' : s).replace(/[\u0000-\u001f<>]/g, '').slice(0, n);
+const send = (ws, o) => { if (ws.readyState === 1) { try { ws.send(typeof o === 'string' ? o : JSON.stringify(o)); } catch (e) {} } };
+const roleOf = (i) => (i === 0 ? 'h' : i === 1 ? 'g' : 'p' + (i + 1));
+
+const members = (r) => r.slots.filter(Boolean);
+const slotOf = (r, ws) => r.slots.findIndex(p => p && p.ws === ws);
+
+function publicRoom(r) {
+  const ps = r.slots.map(p => (p ? { id: p.uid, n: p.name, role: roleOf(r.slots.indexOf(p)) } : null));
+  while (ps.length && ps[ps.length - 1] === null) ps.pop();       /* хвост из пустых слотов не нужен */
+  const h = r.slots[0] ? { id: r.slots[0].uid, n: r.slots[0].name } : null;
+  const g = r.slots[1] ? { id: r.slots[1].uid, n: r.slots[1].name } : null;
+  return { code: r.code, cfg: r.cfg, st: r.st, size: r.size, h, g, ps, n: members(r).length,
+           fill: r.fillAt && r.st === 'wait' ? Math.max(0, r.fillAt - Date.now()) : 0 };
+}
+function broadcast(r, o, except) {
+  const s = typeof o === 'string' ? o : JSON.stringify(o);
+  for (const p of members(r)) if (p.ws !== except) send(p.ws, s);
+}
+function pushRoom(r) { broadcast(r, { t: 'room', room: publicRoom(r) }); }
+
+function newRoom(cfg, ws, pass, pub) {
+  const mode = MODES[cfg.mode] ? cfg.mode : 'duel';
+  let size = MODES[mode];
+  if (mode === 'squad') size = Math.max(SQUAD_MIN, Math.min(SQUAD_MAX, +cfg.size || SQUAD_MAX));
+  const c = code(); if (!c) return null;
+  const r = {
+    code: c, size, st: 'wait', slots: new Array(size).fill(null), pass: pass || '', last: Date.now(),
+    pub: !!pub, fillAt: 0,
+    cfg: { mode, size, rounds: Math.max(1, Math.min(15, +cfg.rounds || 7)), hs: cfg.hs ? 1 : 0,
+           style: clean(cfg.style, 8) || 'def', zone: cfg.zone ? 1 : 0, abil: cfg.abil === 0 || cfg.abil === false ? 0 : 1,
+           name: clean(cfg.name, 20), lock: pass ? 1 : 0, quick: pub ? 1 : 0 }
   };
-  if (req.url === '/' || req.url === '/health') {
+  if (pub) r.fillAt = Date.now() + FILL_MS;
+  rooms.set(c, r);
+  return r;
+}
+function seat(r, ws) {                  /* посадить игрока в первый свободный слот */
+  const i = r.slots.findIndex(p => !p);
+  if (i < 0) return -1;
+  r.slots[i] = { ws, uid: ws.uid, name: ws.name };
+  ws.room = r; r.last = Date.now();
+  return i;
+}
+function startRoom(r) {
+  if (r.st !== 'wait') return;
+  r.st = 'play'; r.startAt = Date.now(); r.fillAt = 0;
+  pushRoom(r);
+}
+function closeRoom(r, reason) {
+  broadcast(r, { t: 'closed', reason });
+  for (const p of members(r)) p.ws.room = null;
+  rooms.delete(r.code);
+}
+function removePlayer(ws) {
+  const r = ws.room; if (!r) return;
+  ws.room = null;
+  const i = slotOf(r, ws); if (i < 0) return;
+  r.slots[i] = null;
+  if (i === 0 || members(r).length === 0) { closeRoom(r, 'host_left'); return; }   /* хозяин ушёл - комната закрывается */
+  if (r.st === 'play') broadcast(r, { t: 'gone', i });
+  broadcast(r, { t: 'left', role: roleOf(i), i });
+  pushRoom(r);
+}
+
+const server = http.createServer((req, res) => {
+  const h = { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
+  if (req.url === '/' || req.url.startsWith('/health')) {
     res.writeHead(200, h);
-    res.end('ok');
-  } else if (req.url === '/stats') {
-    let players = 0;
-    rooms.forEach(r => (players += r.players.size));
-    res.writeHead(200, { ...h, 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, rooms: rooms.size, players, uptime: Math.round(process.uptime()) }));
-  } else {
-    res.writeHead(404, h);
-    res.end('not found');
-  }
+    res.end(JSON.stringify({ ok: true, name: 'ff-game-server', v: 2, rooms: rooms.size, players: conns, up: Math.round(process.uptime()) }));
+  } else { res.writeHead(404, h); res.end('{"ok":false}'); }
 });
+const wss = new WebSocketServer({ server, maxPayload: MAX_MSG, perMessageDeflate: false });
 
-const wss = new WebSocketServer({ server, maxPayload: 4096 });
+wss.on('connection', (ws) => {
+  if (conns >= MAX_CONN) { send(ws, { t: 'error', e: 'busy' }); ws.close(); return; }
+  conns++;
+  ws.room = null; ws.alive = true; ws.tokens = BURST; ws.tokAt = Date.now(); ws.uid = ''; ws.name = '';
+  send(ws, { t: 'hello', v: 2, modes: MODES, fill: FILL_MS });
+  ws.on('pong', () => { ws.alive = true; });
 
-/* ---------- вспомогательное ---------- */
-const num = (v, lo, hi, def = 0) => (typeof v === 'number' && isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def);
-const r3 = x => Math.round(x * 1000) / 1000;
-const cleanCode = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
-const cleanName = n => String(n || 'Игрок').replace(/[<>&"]/g, '').slice(0, 16) || 'Игрок';
-function send(ws, obj) {
-  if (ws.readyState === 1) {
-    try { ws.send(JSON.stringify(obj)); } catch (e) { /* соединение закрыто */ }
-  }
-}
-function broadcast(room, obj, exceptId) {
-  const s = JSON.stringify(obj);
-  room.players.forEach(p => {
-    if (p.id !== exceptId && p.ws.readyState === 1) {
-      try { p.ws.send(s); } catch (e) { /* ignore */ }
-    }
-  });
-}
-function teamCount(room, team) {
-  let n = 0;
-  room.players.forEach(p => { if (p.team === team) n++; });
-  return n;
-}
-function pickTeam(room, want) {
-  if ((want === 'A' || want === 'B') && teamCount(room, want) < TEAM_MAX) return want;
-  const a = teamCount(room, 'A'), b = teamCount(room, 'B');
-  if (a >= TEAM_MAX && b >= TEAM_MAX) return null;
-  return a <= b ? 'A' : 'B';
-}
-function publicInfo(p) {
-  return { id: p.id, name: p.name, team: p.team, fi: p.fi, hp: p.hp, dead: p.dead ? 1 : 0 };
-}
-
-/* ---------- подключения ---------- */
-wss.on('connection', ws => {
-  ws.isAlive = true;
-  ws.meta = null;               // {room, player}
-  ws.cnt = 0;
-  ws.cntT = Date.now();
-
-  ws.on('pong', () => { ws.isAlive = true; });
-
-  ws.on('message', raw => {
-    // защита от спама
+  ws.on('message', (raw) => {
     const now = Date.now();
-    if (now - ws.cntT > 1000) { ws.cnt = 0; ws.cntT = now; }
-    if (++ws.cnt > MSG_PER_SEC) return;
-
-    let m;
-    try { m = JSON.parse(raw.toString()); } catch (e) { return; }
+    ws.tokens = Math.min(BURST, ws.tokens + (now - ws.tokAt) / 1000 * RATE); ws.tokAt = now;
+    if (--ws.tokens < 0) return;
+    let m; try { m = JSON.parse(raw); } catch (e) { return; }
     if (!m || typeof m.t !== 'string') return;
-
-    if (m.t === 'ping') { send(ws, { t: 'pong', n: m.n || 0 }); return; }
-
-    if (m.t === 'join') { onJoin(ws, m); return; }
-
-    const meta = ws.meta;
-    if (!meta) return;
-    const room = meta.room, me = meta.player;
-    room.last = now;
+    const room = ws.room;
+    if (room) room.last = now;
+    const who = () => (room ? slotOf(room, ws) : -1);
 
     switch (m.t) {
-      case 's': {   // состояние игрока
-        if (me.dead) return;
-        me.s = [
-          r3(num(m.x, -5000, 5000)), r3(num(m.z, -5000, 5000)), r3(num(m.y, -10, 10)),
-          r3(num(m.pe, -2, 2)), r3(num(m.sp, 0, 30)), num(m.st, 0, 3) | 0,
-          String(m.w || '').slice(0, 12), String(m.fi || me.fi).slice(0, 12),
-          r3(num(m.h, -5, 200)), m.rl ? 1 : 0, m.hl ? 1 : 0, m.dn ? 1 : 0
-        ];
-        me.dirty = true;
+      case 'ping': send(ws, { t: 'pong', c: m.c, s: now }); break;
+
+      case 'create': {
+        if (room) return send(ws, { t: 'error', e: 'already_in_room' });
+        if (rooms.size >= MAX_ROOMS) return send(ws, { t: 'error', e: 'server_full' });
+        ws.uid = clean(m.uid, 24); ws.name = clean(m.name, 16) || 'Игрок';
+        const r = newRoom((m.cfg && typeof m.cfg === 'object') ? m.cfg : {}, ws, m.pass ? clean(m.pass, 12) : '', false);
+        if (!r) return send(ws, { t: 'error', e: 'server_full' });
+        seat(r, ws);
+        send(ws, { t: 'created', code: r.code, role: 'h', i: 0 });
+        pushRoom(r);
         break;
       }
-      case 'hit': {   // я попал в игрока: урон считает сервер
-        if (room.state !== 'play' || me.dead || me.dn) return;
-        const v = room.players.get(m.to);
-        if (!v || v.dead || v.team === me.team) return;
-        if (now - me.hitT < 25) return;           // не чаще 40 попаданий в секунду
-        me.hitT = now;
-        const dmg = num(m.dmg, 1, 200);
-        v.hp = Math.max(0, v.hp - dmg);
-        broadcast(room, { t: 'hp', id: v.id, hp: v.hp, by: me.id, hs: m.hs ? 1 : 0 });
-        if (v.hp <= 0) {
-          v.dead = true;
-          me.kills++;
-          broadcast(room, { t: 'kill', id: v.id, by: me.id, hs: m.hs ? 1 : 0, kills: me.kills });
-          checkRound(room);
+
+      case 'join': {
+        if (room) return send(ws, { t: 'error', e: 'already_in_room' });
+        const r = rooms.get(clean(m.code, 5).toUpperCase());
+        if (!r) return send(ws, { t: 'error', e: 'no_room' });
+        if (r.pass && r.pass !== clean(m.pass, 12)) return send(ws, { t: 'error', e: 'bad_pass' });
+        if (r.st !== 'wait') return send(ws, { t: 'error', e: 'already_started' });
+        ws.uid = clean(m.uid, 24); ws.name = clean(m.name, 16) || 'Игрок';
+        const i = seat(r, ws);
+        if (i < 0) return send(ws, { t: 'error', e: 'room_full' });
+        send(ws, { t: 'joined', code: r.code, role: roleOf(i), i });
+        pushRoom(r);
+        break;
+      }
+
+      case 'quick': {                       /* быстрый поиск: войти в открытую комнату или создать свою */
+        if (room) return send(ws, { t: 'error', e: 'already_in_room' });
+        const mode = MODES[m.mode] ? m.mode : 'duel';
+        ws.uid = clean(m.uid, 24); ws.name = clean(m.name, 16) || 'Игрок';
+        let r = null;
+        for (const x of rooms.values()) {
+          if (x.pub && x.st === 'wait' && x.cfg.mode === mode && x.slots.some(p => !p) && now < x.fillAt) { r = x; break; }
         }
+        if (r) {
+          const i = seat(r, ws);
+          send(ws, { t: 'joined', code: r.code, role: roleOf(i), i, quick: 1 });
+        } else {
+          if (rooms.size >= MAX_ROOMS) return send(ws, { t: 'error', e: 'server_full' });
+          r = newRoom(Object.assign({ mode }, (m.cfg && typeof m.cfg === 'object') ? m.cfg : {}), ws, '', true);
+          if (!r) return send(ws, { t: 'error', e: 'server_full' });
+          seat(r, ws);
+          send(ws, { t: 'created', code: r.code, role: 'h', i: 0, quick: 1 });
+        }
+        if (!r.slots.some(p => !p)) startRoom(r); else pushRoom(r);   /* состав полный - старт сразу */
         break;
       }
-      case 'heal': {
-        if (me.dead) return;
-        me.hp = Math.min(MAX_HP, me.hp + num(m.v, 0, 200));
-        broadcast(room, { t: 'hp', id: me.id, hp: me.hp, by: me.id });
+
+      case 'start': {                       /* только хозяин запускает матч */
+        if (!room) return;
+        if (who() !== 0) return send(ws, { t: 'error', e: 'not_host' });
+        if (members(room).length < 2 && room.cfg.mode !== 'br') return send(ws, { t: 'error', e: 'need_players' });
+        startRoom(room);
         break;
       }
-      case 'ev': {   // выстрел, упал, подняли, граната и т.п. просто пересылаем остальным
-        const k = String(m.k || '').slice(0, 12);
-        if (!k) return;
-        let d = m.d;
-        if (d && JSON.stringify(d).length > 400) d = null;
-        broadcast(room, { t: 'ev', from: me.id, k, d: d === undefined ? null : d }, me.id);
+
+      case 'cfg': {                         /* хозяин меняет настройки до старта */
+        if (!room || room.st !== 'wait' || who() !== 0 || !m.cfg || typeof m.cfg !== 'object') return;
+        const c = m.cfg;
+        if (c.rounds != null) room.cfg.rounds = Math.max(1, Math.min(15, +c.rounds || 7));
+        if (c.hs != null) room.cfg.hs = c.hs ? 1 : 0;
+        if (c.style != null) room.cfg.style = clean(c.style, 8) || 'def';
+        if (c.zone != null) room.cfg.zone = c.zone ? 1 : 0;
+        if (c.abil != null) room.cfg.abil = c.abil ? 1 : 0;
+        pushRoom(room);
         break;
       }
+
       case 'chat': {
-        const text = String(m.m || '').slice(0, 120);
-        if (text) broadcast(room, { t: 'chat', from: me.id, name: me.name, m: text });
+        if (!room) return;
+        const i = who(); if (i < 0) return;
+        const text = clean(m.text, 80); if (!text) return;
+        broadcast(room, { t: 'chat', n: room.slots[i].name, text, role: roleOf(i), i });
         break;
       }
-      case 'start': {   // начать матч (только хозяин комнаты)
-        if (room.host !== me.id || room.state === 'play') return;
-        startRound(room);
+
+      case 'rt': {                          /* дуэль: положение игрока -> всем остальным */
+        if (!room || room.st !== 'play' || !m.p || typeof m.p !== 'object') return;
+        const i = who(); if (i < 0) return;
+        broadcast(room, { t: 'rt', from: roleOf(i), p: m.p }, ws);
         break;
       }
-      default: break;
+
+      case 'ev': {                          /* дуэль: урон -> всем остальным (ограничен) */
+        if (!room || room.st !== 'play' || !m.ev || typeof m.ev !== 'object') return;
+        const i = who(); if (i < 0) return;
+        const ev = { n: m.ev.n | 0, d: Math.max(0, Math.min(250, +m.ev.d || 0)), h: m.ev.h ? 1 : 0 };
+        broadcast(room, { t: 'ev', from: roleOf(i), ev }, ws);
+        break;
+      }
+
+      case 'g': {                           /* отряд/БР: игровые данные. to: 'all' | 'h' | номер слота */
+        if (!room || room.st !== 'play' || m.d == null || typeof m.d !== 'object') return;
+        const i = who(); if (i < 0) return;
+        const out = JSON.stringify({ t: 'g', i, d: m.d });
+        if (m.to === 'all') { for (const p of members(room)) if (p.ws !== ws) send(p.ws, out); }
+        else if (m.to === 'h') { const p = room.slots[0]; if (p && p.ws !== ws) send(p.ws, out); }
+        else if (Number.isInteger(m.to) && m.to >= 0 && m.to < room.size) { const p = room.slots[m.to]; if (p && p.ws !== ws) send(p.ws, out); }
+        break;
+      }
+
+      case 'leave': removePlayer(ws); send(ws, { t: 'left_ok' }); break;
     }
   });
 
-  ws.on('close', () => leave(ws));
-  ws.on('error', () => leave(ws));
+  ws.on('close', () => { conns--; removePlayer(ws); });
+  ws.on('error', () => {});
 });
 
-function onJoin(ws, m) {
-  if (ws.meta) return;
-  const code = cleanCode(m.room);
-  if (code.length < 3) { send(ws, { t: 'err', m: 'Код комнаты: от 3 до 8 букв или цифр' }); return; }
-  let room = rooms.get(code);
-  if (!room) {
-    if (rooms.size >= MAX_ROOMS) { send(ws, { t: 'err', m: 'Сервер переполнен, попробуй позже' }); return; }
-    room = { code, players: new Map(), host: null, state: 'lobby', round: 0, score: { A: 0, B: 0 }, last: Date.now() };
-    rooms.set(code, room);
-  }
-  if (room.players.size >= MAX_PLAYERS) { send(ws, { t: 'err', m: 'Комната полная (8 игроков)' }); return; }
-  if (room.state === 'play') { send(ws, { t: 'err', m: 'Матч уже идёт' }); return; }
-  // тот же игрок зашёл второй раз: выкидываем старое соединение
-  room.players.forEach(p => { if (m.uid && p.uid === String(m.uid)) { try { p.ws.close(); } catch (e) { /* */ } } });
-  const team = pickTeam(room, m.team);
-  if (!team) { send(ws, { t: 'err', m: 'Обе команды заполнены' }); return; }
-  const p = {
-    id: 'p' + (nextId++), uid: String(m.uid || '').slice(0, 24), ws, name: cleanName(m.name),
-    team, fi: String(m.fi || '').slice(0, 12), hp: MAX_HP, dead: false, dn: 0, kills: 0,
-    s: null, dirty: false, hitT: 0
-  };
-  room.players.set(p.id, p);
-  if (!room.host) room.host = p.id;
-  ws.meta = { room, player: p };
-  send(ws, {
-    t: 'joined', id: p.id, team, host: room.host, room: code, state: room.state,
-    players: Array.from(room.players.values()).map(publicInfo)
-  });
-  broadcast(room, { t: 'pj', p: publicInfo(p) }, p.id);
-}
-
-function leave(ws) {
-  const meta = ws.meta;
-  if (!meta) return;
-  ws.meta = null;
-  const room = meta.room, p = meta.player;
-  room.players.delete(p.id);
-  broadcast(room, { t: 'pl', id: p.id });
-  if (room.players.size === 0) { rooms.delete(room.code); return; }
-  if (room.host === p.id) {
-    room.host = room.players.keys().next().value;
-    broadcast(room, { t: 'host', id: room.host });
-  }
-  if (room.state === 'play') checkRound(room);
-}
-
-/* ---------- раунды ---------- */
-function startRound(room) {
-  room.state = 'play';
-  room.round++;
-  room.players.forEach(p => { p.hp = MAX_HP; p.dead = false; p.dn = 0; p.s = null; });
-  broadcast(room, { t: 'start', round: room.round, score: room.score });
-}
-function checkRound(room) {
-  if (room.state !== 'play') return;
-  let a = 0, b = 0;
-  room.players.forEach(p => { if (!p.dead) { if (p.team === 'A') a++; else b++; } });
-  if (a > 0 && b > 0) return;
-  const win = a > 0 ? 'A' : b > 0 ? 'B' : null;
-  if (win) room.score[win]++;
-  room.state = 'lobby';
-  broadcast(room, { t: 'round', win, score: room.score, round: room.round });
-}
-
-/* ---------- рассылка позиций пакетом ---------- */
+/* пульс: убираем «мёртвые» соединения; заодно сервер не засыпает, пока кто-то в игре */
 setInterval(() => {
-  rooms.forEach(room => {
-    if (room.state !== 'play') return;
-    const snap = {};
-    let any = false;
-    room.players.forEach(p => {
-      if (p.dirty && p.s) { snap[p.id] = p.s; p.dirty = false; any = true; }
-    });
-    if (any) broadcast(room, { t: 'snap', p: snap });
-  });
-}, TICK_MS);
-
-/* ---------- обрыв связи и чистка ---------- */
+  for (const ws of wss.clients) {
+    if (!ws.alive) { ws.terminate(); continue; }
+    ws.alive = false; try { ws.ping(); } catch (e) {}
+  }
+}, 20000);
+/* быстрый поиск: время вышло (12 c) - стартуем, недостающих добавят боты; зависшие комнаты удаляем */
 setInterval(() => {
-  wss.clients.forEach(ws => {
-    if (!ws.isAlive) { ws.terminate(); return; }
-    ws.isAlive = false;
-    try { ws.ping(); } catch (e) { /* */ }
-  });
   const now = Date.now();
-  rooms.forEach((room, code) => { if (now - room.last > ROOM_IDLE_MS) rooms.delete(code); });
-}, 15000);
+  for (const r of [...rooms.values()]) {
+    if (r.st === 'wait' && r.fillAt && now >= r.fillAt) startRoom(r);
+    if (now - r.last > IDLE_MS) closeRoom(r, 'idle');
+  }
+}, 250);
 
-server.listen(PORT, () => console.log('FF squad server on port ' + PORT));
+server.listen(PORT, '0.0.0.0', () => console.log('ff-game-server v2 слушает порт ' + PORT));
